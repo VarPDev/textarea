@@ -3,7 +3,9 @@
 A _minimalist_ text editor that lives entirely in your browser and stores everything in the URL hash.
 
 <p align="center">
-  <img src=".github/textarea-my-screenshot.webp" alt="Screenshot of textarea.my" width="696" height="456">
+  <a href="https://textarea.my/#VZA9TgMxEIV7n2KkdJZIejoURIGgYaGgnGSHeITXXtmzG0zFAZDSREoTlIZDIHGbXIAcAXsTClrP-_meRyD0IhgIx01S6gJ0w44btBxFDzegmsUHEIMClnuKQE44kE3ADpLvAsyCX0YKgK6GmMVF01NIYtgtikoMwcPdDRiMZqyUEWnj-WTyr3s0gitC6bJbqTM47Dbbn68VaD31TZsfI3unNezf1vBYSge4BUmE-UlANSxZDNT0ZFFoCFlvcsJf9clemVx6JHdeMuws5Yw2FVgsnNm5374fdqvvbK4kWTo5p12e1_ArDYus98_HxmlVQc8Il9Tfe2_zAKVvsabjdf_xWZaU37nGHqt54FZ01vwC">  
+    <img src=".github/textarea-my-screenshot.webp" alt="Screenshot of textarea.my" width="550" height="386">
+  </a>
 </p>
 
 ## Features
@@ -15,9 +17,7 @@ A _minimalist_ text editor that lives entirely in your browser and stores everyt
 ## Pro tips
 
 - Start your document with `# Title` to set a custom page title
-- Your data lives in localStorage AND the URL. Double the fun!
 - Add a `style` attribute to the `<article>` tag via DevTools. It'll be saved in the URL too!
-- Add [`/qr`](https://textarea.my/qr#c0_NSy1KLElVSFQIDFJIzk9JVUjLL1KozC8tUsjLL0ktVgQA) to get a QR code for the current page
 
 ## Examples
 
@@ -27,8 +27,8 @@ A _minimalist_ text editor that lives entirely in your browser and stores everyt
 
 ## Related
 
-- [wiki](https://github.com/antonmedv/wiki) – a single file Wiki engine based on textarea.my
+- [numbr.dev](https://numbr.dev) – my another website, same as textarea, only support calculations like `1 USD in EUR =`.
 
----
+## License
 
-*Made with ❤️ and JavaScript*
+[MIT](LICENSE)
