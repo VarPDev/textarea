@@ -282,6 +282,7 @@
 
   #password-dialog .dialog-content {
     background: var(--elevated);
+    font-family: system-ui;
     padding: 30px;
     border-radius: 12px;
     box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
@@ -377,13 +378,6 @@
     }
   }
 
-  #password-dialog .checkbox-container {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 15px;
-  }
-
   #password-dialog .error {
     color: #d32f2f;
     font-size: 14px;
@@ -394,7 +388,7 @@
 <article contenteditable="plaintext-only" spellcheck autofocus></article>
 <button id="button" class="noprint">
   <svg width="24" height="24" viewBox="0 0 24 24" fill="none"
-    stroke="currentColor"
+       stroke="currentColor"
        stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
     <circle cx="12" cy="12" r="1"></circle>
     <circle cx="12" cy="5" r="1"></circle>
@@ -418,7 +412,7 @@
     <svg aria-hidden="true" focusable="false" width="22" height="22">
       <use xlink:href="#icon-lock"></use>
     </svg>
-    <span id="encryption-status">Enable encryption</span>
+    <span id="encryption-status">Encrypt</span>
   </a>
   <a class="item" id="save-as-text" href="" role="menuitem">
     <svg aria-hidden="true" focusable="false" width="22" height="22">
@@ -435,21 +429,11 @@
 </div>
 <div id="notification" class="noprint"></div>
 <div id="password-dialog" class="noprint">
-  <div class="dialog-content">
-    <h2 id="dialog-title">Password Required</h2>
-    <p id="dialog-description">
-      This document is encrypted. Enter the password to decrypt it.
-    </p>
-    <div
-      class="checkbox-container"
-      id="encryption-toggle-container"
-      style="display: none"
-    >
-      <input type="checkbox" id="enable-encryption" />
-      <label for="enable-encryption">Enable encryption for this document</label>
-    </div>
-    <input type="password" id="password-input" placeholder="Enter password" />
-    <div class="error" id="password-error" style="display: none"></div>
+  <div class="dialog-content" role="dialog" aria-modal="true" aria-labelledby="dialog-title" aria-describedby="dialog-description">
+    <h2 id="dialog-title"></h2>
+    <p id="dialog-description"></p>
+    <input type="password" id="password-input" placeholder="Password" autocomplete="off" aria-labelledby="dialog-title">
+    <div class="error" id="password-error" role="alert" style="display: none"></div>
     <div class="buttons">
       <button class="secondary" id="password-cancel">Cancel</button>
       <button class="primary" id="password-submit">OK</button>
@@ -479,189 +463,166 @@
 
   console.log('%cGitHub https://github.com/antonmedv/textarea', 'font-size: 16px; border: 1px solid lightblue; border-radius: 12px; padding: 10px 14px; ')
 
-  // State of the encryption
-  let encryptionPassword = null
-  let isEncrypted = false
+  // Optional password encryption.
+  // An encrypted hash looks like "#e." + base64url(salt | iv | AES-GCM(deflate(content))).
+  // "." is not in the base64url alphabet, so a plain hash can never start with "e.".
+  const ENCRYPTED_PREFIX = 'e.'
+  const SALT_LENGTH = 16
+  const IV_LENGTH = 12
+  const PBKDF2_ITERATIONS = 600000
 
-  // Sposta qui la funzione updateEncryptionStatus
+  // Key and salt of the current document; null when the document is not encrypted.
+  // The key is derived once per password and reused, every save gets a fresh IV.
+  let encryption = null
+  // Encrypted payload waiting for its password; while set, the document is not saved.
+  let lockedPayload = null
+
   function updateEncryptionStatus() {
-    const encryptionStatus = document.querySelector('#encryption-status')
-    if (encryptionStatus) {
-      if (isEncrypted) {
-        encryptionStatus.textContent = 'Disable encryption'
-      } else {
-        encryptionStatus.textContent = 'Enable encryption'
-      }
-    }
+    const status = document.querySelector('#encryption-status')
+    if (!status) return
+    if (lockedPayload) status.textContent = 'Unlock'
+    else if (encryption) status.textContent = 'Decrypt'
+    else status.textContent = 'Encrypt'
   }
 
-  // Functions for encryption/decryption
+  function setLocked(payload) {
+    lockedPayload = payload
+    article.contentEditable = payload ? 'false' : 'plaintext-only'
+    updateEncryptionStatus()
+  }
+
   async function deriveKey(password, salt) {
-    const encoder = new TextEncoder()
     const keyMaterial = await crypto.subtle.importKey(
-      'raw',
-      encoder.encode(password),
-      { name: 'PBKDF2' },
-      false,
-      ['deriveBits', 'deriveKey'],
-    )
+      'raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey'])
     return crypto.subtle.deriveKey(
-      {
-        name: 'PBKDF2',
-        salt: salt,
-        iterations: 100000,
-        hash: 'SHA-256',
-      },
+      {name: 'PBKDF2', salt, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256'},
       keyMaterial,
-      { name: 'AES-GCM', length: 256 },
+      {name: 'AES-GCM', length: 256},
       false,
       ['encrypt', 'decrypt'],
     )
   }
 
-  async function encryptData(text, password) {
-    const encoder = new TextEncoder()
-    const data = encoder.encode(text)
-    const salt = crypto.getRandomValues(new Uint8Array(16))
-    const iv = crypto.getRandomValues(new Uint8Array(12))
-    const key = await deriveKey(password, salt)
+  async function newEncryption(password) {
+    const salt = crypto.getRandomValues(new Uint8Array(SALT_LENGTH))
+    return {salt, key: await deriveKey(password, salt)}
+  }
 
-    const encrypted = await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv: iv },
-      key,
-      data,
-    )
-
-    // Combina salt + iv + encrypted data
-    const result = new Uint8Array(
-      salt.length + iv.length + encrypted.byteLength,
-    )
+  async function encrypt(bytes, {salt, key}) {
+    const iv = crypto.getRandomValues(new Uint8Array(IV_LENGTH))
+    const encrypted = new Uint8Array(await crypto.subtle.encrypt({name: 'AES-GCM', iv}, key, bytes))
+    const result = new Uint8Array(salt.length + iv.length + encrypted.length)
     result.set(salt, 0)
     result.set(iv, salt.length)
-    result.set(new Uint8Array(encrypted), salt.length + iv.length)
-
+    result.set(encrypted, salt.length + iv.length)
     return result
   }
 
-  async function decryptData(encryptedData, password) {
-    const salt = encryptedData.slice(0, 16)
-    const iv = encryptedData.slice(16, 28)
-    const data = encryptedData.slice(28)
-
+  // Throws if the password is wrong or the data is corrupted (AES-GCM authentication fails).
+  async function decrypt(payload, password) {
+    const salt = payload.slice(0, SALT_LENGTH)
+    const iv = payload.slice(SALT_LENGTH, SALT_LENGTH + IV_LENGTH)
+    const data = payload.slice(SALT_LENGTH + IV_LENGTH)
     const key = await deriveKey(password, salt)
-
-    try {
-      const decrypted = await crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: iv },
-        key,
-        data,
-      )
-      return new TextDecoder().decode(decrypted)
-    } catch (e) {
-      throw new Error('Wrong password or corrupted data')
-    }
+    const bytes = new Uint8Array(await crypto.subtle.decrypt({name: 'AES-GCM', iv}, key, data))
+    return {bytes, encryption: {salt, key}}
   }
 
-  function showPasswordDialog(mode = 'decrypt', callback) {
-    console.log('showPasswordDialog called with mode:', mode)
-    const dialog = document.getElementById('password-dialog')
-    const title = document.getElementById('dialog-title')
-    const description = document.getElementById('dialog-description')
-    const input = document.getElementById('password-input')
-    const error = document.getElementById('password-error')
-    const submit = document.getElementById('password-submit')
-    const cancel = document.getElementById('password-cancel')
-    const encryptionToggle = document.getElementById(
-      'encryption-toggle-container',
-    )
-    const enableEncryption = document.getElementById('enable-encryption')
+  // Shows the password dialog. `submit(password)` runs while the dialog is open:
+  // if it throws, its message is shown and the dialog stays open for another try.
+  // Resolves to true once `submit` succeeds, to false if the user cancels.
+  function askPassword({title, description, submitLabel, submit}) {
+    const dialog = document.querySelector('#password-dialog')
+    const input = document.querySelector('#password-input')
+    const error = document.querySelector('#password-error')
+    const submitButton = document.querySelector('#password-submit')
+    const cancelButton = document.querySelector('#password-cancel')
 
-    console.log('Dialog element:', dialog)
-    console.log('Dialog element exists:', !!dialog)
-
-    if (!dialog) {
-      console.error('Password dialog element not found!')
-      return
-    }
-
+    document.querySelector('#dialog-title').textContent = title
+    document.querySelector('#dialog-description').textContent = description
+    submitButton.textContent = submitLabel
     input.value = ''
+    error.textContent = ''
     error.style.display = 'none'
-
-    if (mode === 'decrypt') {
-      title.textContent = 'Password Required'
-      description.textContent =
-        'This document is encrypted. Enter the password to decrypt it.'
-      encryptionToggle.style.display = 'none'
-    } else if (mode === 'set') {
-      title.textContent = 'Set Password'
-      description.textContent =
-        'Enter a password to encrypt this document. Anyone with the link will need this password to view the content.'
-      encryptionToggle.style.display = 'none'
-    } else if (mode === 'ask') {
-      title.textContent = 'Document Encryption'
-      description.textContent =
-        'Do you want to encrypt this document with a password?'
-      encryptionToggle.style.display = 'flex'
-      enableEncryption.checked = false
-    }
-
-    const cleanup = () => {
-      submit.onclick = null
-      cancel.onclick = null
-      input.onkeypress = null
-    }
-
-    const handleSubmit = async () => {
-      if (mode === 'ask' && !enableEncryption.checked) {
-        cleanup()
-        dialog.classList.remove('visible')
-        callback(null)
-        return
-      }
-
-      const password = input.value
-      if (!password || password.trim() === '') {
-        error.textContent = 'Password is required'
-        error.style.display = 'block'
-        return
-      }
-
-      cleanup()
-      dialog.classList.remove('visible')
-      callback(password)
-    }
-
-    const handleCancel = () => {
-      cleanup()
-      dialog.classList.remove('visible')
-      callback(null)
-    }
-
-    const handleKeypress = (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault()
-        handleSubmit()
-      } else if (e.key === 'Escape') {
-        e.preventDefault()
-        handleCancel()
-      }
-    }
-
-    // Ensure previous handlers are removed
-    cleanup()
-
-    submit.onclick = handleSubmit
-    cancel.onclick = handleCancel
-    input.onkeypress = handleKeypress
-
     dialog.classList.add('visible')
-    setTimeout(() => input.focus(), 100)
+    input.focus()
+
+    return new Promise(resolve => {
+      let busy = false
+
+      const close = result => {
+        dialog.classList.remove('visible')
+        submitButton.onclick = null
+        cancelButton.onclick = null
+        dialog.onkeydown = null
+        resolve(result)
+      }
+
+      const onSubmit = async () => {
+        if (busy) return
+        const password = input.value
+        if (password === '') {
+          error.textContent = 'Password is required'
+          error.style.display = 'block'
+          return
+        }
+        busy = true
+        submitButton.disabled = true
+        try {
+          await submit(password)
+          close(true)
+        } catch (e) {
+          error.textContent = e.message
+          error.style.display = 'block'
+          input.select()
+        } finally {
+          busy = false
+          submitButton.disabled = false
+        }
+      }
+
+      submitButton.onclick = onSubmit
+      cancelButton.onclick = () => close(false)
+      dialog.onkeydown = event => {
+        if (event.key === 'Enter') {
+          event.preventDefault()
+          onSubmit()
+        } else if (event.key === 'Escape') {
+          event.preventDefault()
+          close(false)
+        }
+      }
+    })
+  }
+
+  async function unlock() {
+    const payload = lockedPayload
+    return askPassword({
+      title: 'Password required',
+      description: 'This document is encrypted. Enter the password to open it.',
+      submitLabel: 'Open',
+      submit: async password => {
+        let result
+        try {
+          result = await decrypt(payload, password)
+        } catch (e) {
+          throw new Error('Wrong password. Try again.')
+        }
+        encryption = result.encryption
+        setLocked(null)
+        setContent(await inflate(result.bytes))
+        updateTitle()
+        article.focus()
+      },
+    })
   }
 
   async function load() {
     try {
       if (location.hash !== '') await set(location.hash)
     } catch (e) {
+      encryption = null
+      setLocked(null)
       article.textContent = ''
       article.removeAttribute('style')
     }
@@ -669,6 +630,7 @@
   }
 
   async function save() {
+    if (lockedPayload) return
     const hash = await get()
     if (location.hash !== hash) history.replaceState({}, '', hash)
     updateTitle()
@@ -676,113 +638,35 @@
 
   async function set(hash) {
     if (!hash) return
-
-    try {
-      let decompressed = await decompress(hash.slice(1))
-
-      console.log(
-        'Decompressed data starts with:',
-        decompressed.substring(0, 10)
-      )
-
-      // Check if the data is encrypted (starts with 'ENC:')
-      if (decompressed.startsWith('ENC:')) {
-        console.log('Encrypted document detected, showing password dialog')
-        const encryptedB64 = decompressed.slice(4)
-        const encryptedData = Uint8Array.fromBase64(encryptedB64, {
-          alphabet: 'base64url',
-        })
-
-        // Ask for the password
-        const tryDecrypt = async () => {
-          return new Promise((resolve) => {
-            showPasswordDialog('decrypt', async (password) => {
-              if (!password) {
-                article.textContent = ''
-                resolve()
-                return
-              }
-
-              try {
-                decompressed = await decryptData(encryptedData, password)
-                isEncrypted = true
-                encryptionPassword = password
-
-                const [content, style] = decompressed.split('\x00')
-                const sanitizedContent = content || ''
-                editor.set(sanitizedContent)
-
-                if (style) {
-                  const sanitizedStyle = style.replace(/[<>"']/g, '')
-                  if (!sanitizedStyle.match(/url\(|javascript:/i)) {
-                    article.setAttribute('style', sanitizedStyle)
-                  }
-                }
-
-                // Update UI to reflect encrypted state
-                updateEncryptionStatus()
-
-                await save()
-
-                resolve()
-              } catch (e) {
-                // Wrong password, show error and retry
-                console.error('Wrong password, retrying...', e)
-                setTimeout(() => {
-                  const errorEl = document.getElementById('password-error')
-                  if (errorEl) {
-                    errorEl.textContent = 'Wrong password. Try again.'
-                    errorEl.style.display = 'block'
-                  }
-                  // Recursively call to retry
-                  tryDecrypt().then(resolve)
-                }, 50)
-              }
-            })
-          })
-        }
-
-        await tryDecrypt()
-      } else {
-        console.log('Unencrypted document')
-        // Not encrypted - reset encryption state
-        isEncrypted = false
-        encryptionPassword = null
-        
-        const [content, style] = decompressed.split('\x00')
-        const sanitizedContent = content || ''
-        editor.set(sanitizedContent)
-
-        if (style) {
-          const sanitizedStyle = style.replace(/[<>"']/g, '')
-          if (!sanitizedStyle.match(/url\(|javascript:/i)) {
-            article.setAttribute('style', sanitizedStyle)
-          }
-        }
-        
-        // Update UI to reflect unencrypted state
-        updateEncryptionStatus()
-      }
-    } catch (e) {
-      console.error('Error decrypting:', e)
-      throw e
+    const data = hash.slice(1)
+    encryption = null
+    if (data.startsWith(ENCRYPTED_PREFIX)) {
+      const payload = Uint8Array.fromBase64(data.slice(ENCRYPTED_PREFIX.length), {alphabet: 'base64url'})
+      if (payload.length <= SALT_LENGTH + IV_LENGTH) throw new Error('Invalid encrypted document')
+      setLocked(payload)
+      article.textContent = ''
+      article.removeAttribute('style')
+      await unlock()
+    } else {
+      setLocked(null)
+      setContent(await decompress(data))
     }
+  }
+
+  function setContent(decompressed) {
+    const [content, style] = decompressed.split('\x00')
+    editor.set(content)
+    if (style) article.setAttribute('style', style)
   }
 
   async function get() {
     const style = article.getAttribute('style')
     const content = article.textContent + (style !== null ? '\x00' + style : '')
-
-    // If it is encrypted and we have the password, encrypt
-    if (isEncrypted && encryptionPassword) {
-      const encrypted = await encryptData(content, encryptionPassword)
-      const encryptedB64 = encrypted.toBase64({ alphabet: 'base64url' })
-      const combined = 'ENC:' + encryptedB64
-      return '#' + (await compress(combined))
+    if (encryption) {
+      const payload = await encrypt(await deflate(content), encryption)
+      return '#' + ENCRYPTED_PREFIX + payload.toBase64({alphabet: 'base64url'})
     }
-
-    // Otherwise save without encryption
-    return '#' + (await compress(content))
+    return '#' + await compress(content)
   }
 
   function updateTitle() {
@@ -790,24 +674,30 @@
     document.title = match?.[1] ?? 'Textarea'
   }
 
-  async function compress(string) {
+  async function deflate(string) {
     const byteArray = new TextEncoder().encode(string)
     const stream = new CompressionStream('deflate-raw')
     const writer = stream.writable.getWriter()
     writer.write(byteArray)
     writer.close()
-    const buffer = await new Response(stream.readable).arrayBuffer()
-    return new Uint8Array(buffer).toBase64({alphabet: 'base64url'})
+    return new Uint8Array(await new Response(stream.readable).arrayBuffer())
   }
 
-  async function decompress(b64) {
-    const byteArray = Uint8Array.fromBase64(b64, {alphabet: 'base64url'})
+  async function inflate(byteArray) {
     const stream = new DecompressionStream('deflate-raw')
     const writer = stream.writable.getWriter()
     writer.write(byteArray)
     writer.close()
     const buffer = await new Response(stream.readable).arrayBuffer()
     return new TextDecoder().decode(buffer)
+  }
+
+  async function compress(string) {
+    return (await deflate(string)).toBase64({alphabet: 'base64url'})
+  }
+
+  async function decompress(b64) {
+    return inflate(Uint8Array.fromBase64(b64, {alphabet: 'base64url'}))
   }
 
   function debounce(ms, fn) {
@@ -831,7 +721,7 @@
         const handle = await showSaveFilePicker({
           suggestedName: document.title + '.html',
           types: [{
-              description: 'HTML file',
+            description: 'HTML file',
             accept: {'text/html': ['.html']},
           }],
         })
@@ -862,7 +752,7 @@
         const handle = await showSaveFilePicker({
           suggestedName: document.title + '.txt',
           types: [{
-              description: 'TEXT file',
+            description: 'TEXT file',
             accept: {'text/plain': ['.txt']},
           }],
         })
@@ -965,7 +855,6 @@
     const shareLink = document.querySelector('#share-link')
     const saveAsText = document.querySelector('#save-as-text')
     const toggleEncryption = document.querySelector('#toggle-encryption')
-    const encryptionStatus = document.querySelector('#encryption-status')
 
     updateEncryptionStatus()
 
@@ -1009,36 +898,31 @@
       downloadTXT()
       hideMenu()
     })
-    toggleEncryption.addEventListener('click', (event) => {
+    toggleEncryption.addEventListener('click', async event => {
       event.preventDefault()
       hideMenu()
 
-      if (isEncrypted) {
-        // Disable encryption
-        if (
-          confirm(
-            'Are you sure you want to disable encryption? The document will be saved unencrypted.',
-          )
-        ) {
-          isEncrypted = false
-          encryptionPassword = null
-          updateEncryptionStatus()
-          // Force immediate save to regenerate hash without encryption
-          save().then(() => {
-            notify('Encryption disabled')
-          })
-        }
+      if (lockedPayload) {
+        await unlock()
+      } else if (encryption) {
+        if (!confirm('Remove the password? The link will contain the document unencrypted.')) return
+        encryption = null
+        updateEncryptionStatus()
+        await save()
+        notify('Password removed')
       } else {
-        // Enable encryption
-        showPasswordDialog('set', async (password) => {
-          if (password) {
-            isEncrypted = true
-            encryptionPassword = password
+        const done = await askPassword({
+          title: 'Encrypt document',
+          description: 'Anyone with the link will need this password to read the document. ' +
+            'The password is never stored and cannot be recovered.',
+          submitLabel: 'Encrypt',
+          submit: async password => {
+            encryption = await newEncryption(password)
             updateEncryptionStatus()
             await save()
-            notify('Encryption enabled')
-          }
+          },
         })
+        if (done) notify('Document encrypted')
       }
     })
   }
@@ -1346,7 +1230,7 @@
     <path d="M5 12l14 0"/>
   </symbol>
   <symbol id="icon-share" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.25"
-    stroke-linecap="round"
+          stroke-linecap="round"
           stroke-linejoin="round">
     <path stroke="none" d="M0 0h24v24H0z" fill="none"/>
     <path d="M8 9h-1a2 2 0 0 0 -2 2v8a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-8a2 2 0 0 0 -2 -2h-1"/>
@@ -1359,6 +1243,13 @@
     <path d="M6 4h10l4 4v12a1 1 0 0 1 -1 1h-14a1 1 0 0 1 -1 -1v-15a1 1 0 0 1 1 -1"/>
     <path d="M12 17m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0"/>
     <path d="M9 4l0 5l6 0l0 -5"/>
+  </symbol>
+  <symbol id="icon-lock" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+          stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="none" d="M0 0h24v24H0z" fill="none"/>
+    <path d="M5 13a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v6a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-6z"/>
+    <path d="M11 16a1 1 0 1 0 2 0a1 1 0 0 0 -2 0"/>
+    <path d="M8 11v-4a4 4 0 1 1 8 0v4"/>
   </symbol>
   <symbol id="icon-github" viewBox="0 0 24 24" fill="none" stroke="currentColor"
           stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
